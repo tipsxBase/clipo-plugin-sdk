@@ -1,0 +1,333 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  :root {
+    font: 13px system-ui;
+    color-scheme: light dark;
+  }
+  body {
+    margin: 0;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100vh;
+  }
+  body > header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+  #title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  body > header {
+    border-bottom: 1px solid #8884;
+  }
+  body > :is(header, dialog) button {
+    font: inherit;
+    color: inherit;
+    background: Canvas;
+    padding: 5px 10px;
+    border: 1px solid #8886;
+    border-radius: 7px;
+    min-width: 0;
+  }
+  body > :is(header, dialog) button:enabled {
+    cursor: pointer;
+  }
+  body > :is(header, dialog) button:hover:enabled {
+    background: #8882;
+  }
+  body > :is(header, dialog) button:disabled {
+    opacity: 0.45;
+  }
+  #copy {
+    color: white;
+    background: #2453a4;
+  }
+  #status[role='status'] {
+    font-size: 12px;
+    opacity: 0.75;
+  }
+  #status[data-saved]::before {
+    content: '✓';
+    font-size: 14px;
+    line-height: 1;
+  }
+  #confirm,
+  #status[role='alert'] {
+    color: light-dark(#ae2828, #ff9696);
+  }
+  #editor {
+    min-height: 0;
+    position: relative;
+  }
+  body > dialog {
+    border: 1px solid #8886;
+    border-radius: 10px;
+    max-width: 75vw;
+    overflow-wrap: anywhere;
+  }
+  body > dialog::backdrop {
+    background: #0004;
+  }
+</style>
+<header>
+  <strong id="title"></strong>
+  <span id="status" role="status"></span>
+  <button id="retry" hidden></button>
+  <button id="copy" hidden></button>
+  <button id="discard" hidden></button>
+</header>
+<div id="editor"></div>
+<dialog>
+  <p></p>
+  <button id="cancel" autofocus></button>
+  <button id="confirm"></button>
+</dialog>
+<script>
+/*__CLIPO_CODEC__*/  async function startBoard(storage) {
+    const $ = (selector) => document.querySelector(selector);
+    const zh = navigator.language.startsWith('zh');
+    const t = (cn, en) => (zh ? cn : en);
+    const editor = $('#editor');
+    const title = $('#title');
+    const message = $('#status');
+    const dialog = $('dialog');
+    const untitled = t('未命名画稿', 'Untitled');
+    $('#cancel').textContent = t('取消', 'Cancel');
+    $('#retry').textContent = t('重试', 'Retry');
+    $('#copy').textContent = t('另存为副本', 'Save a copy');
+
+    $('#discard').textContent = t('放弃未保存更改', 'Discard unsaved changes');
+
+    let current;
+    let scene;
+    let timer;
+    let busy = false;
+    let dirty = false;
+    let saving;
+    let failure;
+    let retryAction;
+    const newKey = () =>
+      Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+        n.toString(16).padStart(2, '0')
+      ).join('');
+
+    function controls() {
+      editor.inert = busy;
+      $('#retry').disabled = $('#copy').disabled = $('#discard').disabled = busy;
+    }
+
+    function status(text, error = false) {
+      const saved = !text && !error;
+      message.toggleAttribute('data-saved', saved);
+      message.title = saved ? t('已保存', 'Saved') : '';
+      if (saved) message.setAttribute('aria-label', message.title);
+      else message.removeAttribute('aria-label');
+      message.textContent = text;
+      message.setAttribute('role', error ? 'alert' : 'status');
+      $('#retry').hidden = !error;
+      $('#discard').hidden = !error || !dirty;
+      $('#copy').hidden = !error || !dirty || failure !== 'conflict';
+    }
+
+    function report(error, retry) {
+      failure = error;
+      retryAction = retry;
+      status(
+        error === 'conflict'
+          ? t('画稿已在别处更改，未覆盖原稿。', 'Drawing changed elsewhere. No data overwritten.')
+          : error === 'quota'
+            ? t(
+                '存储已满或画稿过大，请减少画稿内容后重试。',
+                'Storage limit reached. Reduce drawing size and retry.'
+              )
+            : t(
+                '操作失败，未保存的修改仍在当前画板。',
+                'Operation failed. Unsaved changes remain here.'
+              ),
+        true
+      );
+    }
+
+    async function adopt(item, drawing) {
+      await window.mountEditor(drawing, (next) => {
+        scene = next;
+        dirty = true;
+        clearTimeout(timer);
+        status(t('待保存…', 'Unsaved changes…'));
+        timer = setTimeout(flush, 250);
+      });
+      current = item;
+      scene = drawing;
+      dirty = false;
+      failure = null;
+      title.textContent = item.summary || untitled;
+
+      status(item.revision ? '' : t('落笔后自动保存', 'Draw to autosave'));
+    }
+
+    // Snapshot before awaiting. Edits arriving during a write use its returned revision.
+    async function drain() {
+      while (dirty) {
+        const summary = current.summary || untitled;
+        const value = window.encodeDrawing(scene);
+        dirty = false;
+        status(t('正在保存…', 'Saving…'));
+        try {
+          const item = await storage({
+            op: 'put',
+            key: current.key,
+            revision: current.revision,
+            summary,
+            value,
+          });
+          current = item;
+          title.textContent = item.summary;
+        } catch (error) {
+          dirty = true;
+          report(error, flush);
+          return false;
+        }
+      }
+      status('');
+      return true;
+    }
+
+    function flush() {
+      clearTimeout(timer);
+      if (saving) return saving;
+      if (!dirty) return Promise.resolve(true);
+      saving = drain().finally(() => {
+        saving = null;
+      });
+      return saving;
+    }
+    async function commit() {
+      if (window.syncEditor && !(await window.syncEditor())) {
+        window.reportEditorError();
+        return false;
+      }
+      return flush();
+    }
+    window.reportEditorError = () => report('editor', commit);
+
+    async function run(action, saveFirst = true) {
+      if (busy) return;
+
+      busy = true;
+      controls();
+      try {
+        if (saveFirst && !(await commit())) return;
+        await action();
+      } catch (error) {
+        report(error, () => run(action, saveFirst));
+      } finally {
+        busy = false;
+        controls();
+      }
+    }
+
+    async function load(key) {
+      const { summary, revision, value } = await storage({ op: 'get', key });
+      await adopt({ key, summary, revision }, window.decodeDrawing(value));
+    }
+
+    async function restore() {
+      const key = await storage({ op: 'latest' });
+      if (key) await load(key);
+      else await adopt({ key: newKey(), summary: '', revision: null }, window.emptyDrawing());
+    }
+
+    $('#copy').onclick = () =>
+      run(async () => {
+        const summary =
+          Array.from(current.summary || untitled)
+            .slice(0, 54)
+            .join('') + t(' 副本', ' copy');
+        const saved = await storage({
+          op: 'put',
+          key: newKey(),
+          revision: null,
+          summary,
+          value: window.encodeDrawing(scene),
+        });
+        await adopt(saved, scene);
+      }, false);
+    $('#retry').onclick = () => retryAction();
+
+    $('#discard').onclick = () => {
+      dialog.querySelector('p').textContent = t(
+        '放弃未保存的修改，重新读取本机画稿？',
+        'Discard unsaved changes and reload local drawings?'
+      );
+      $('#confirm').textContent = t('放弃修改', 'Discard changes');
+      dialog.showModal();
+    };
+    $('#cancel').onclick = () => dialog.close();
+    $('#confirm').onclick = () => {
+      dialog.close();
+      void run(restore, false);
+    };
+
+    window.openRecord = async (nonce, key) => {
+      let ok = false;
+      if (!busy && !dialog.open) {
+        await run(async () => {
+          if (key === null) await restore();
+          else await load(key);
+          ok = true;
+        });
+      }
+      document.title = (ok ? 'saved-' : 'failed-') + nonce;
+    };
+
+    window.flushBoard = async (nonce) => {
+      const ok = !busy && (await commit()) && !busy && !dirty;
+      document.title = (ok ? 'saved-' : 'failed-') + nonce;
+    };
+    await run(restore);
+    document.title = 'board-ready-v1';
+  }
+
+  // The note editor never touches the workspace collection or autosaves a note.
+  async function startNote() {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    document.querySelector('header').remove();
+    document.body.style.gridTemplateRows = 'minmax(0, 1fr)';
+    const seed = await invoke('drawing_seed');
+    let scene = seed === null ? window.emptyDrawing() : window.decodeDrawing(seed);
+    window.reportEditorError = () => {};
+    await window.mountEditor(scene, (next) => {
+      scene = next;
+    });
+    window.finishDrawing = async (nonce) => {
+      const editor = document.getElementById('editor');
+      editor.inert = true;
+      try {
+        if (window.syncEditor && !(await window.syncEditor())) throw Error('sync');
+        const value = window.encodeDrawing(scene);
+        const preview = await window.renderDrawing(window.decodeDrawing(value));
+        if (value !== window.encodeDrawing(scene)) throw Error('changed');
+        await invoke('drawing_render', { nonce, scene: value, preview });
+      } catch {
+        await invoke('drawing_render', { nonce, scene: null, preview: null });
+      } finally {
+        editor.inert = false;
+      }
+    };
+    document.title = 'board-ready-v1';
+  }
+  if (window.__clipoNote) {
+    startNote().catch(() => {
+      document.title = 'board-failed-v1';
+    });
+  } else {
+    startBoard((request) => window.__TAURI_INTERNALS__.invoke('private_storage', { request }));
+  }
+</script>
